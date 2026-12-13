@@ -71,8 +71,11 @@ interface SlackUser {
   profile?: { email?: string; real_name?: string };
 }
 
-/** Rewrites one offline notice (a message, or the Home tab). */
-type Show = (text: string, button?: boolean) => Promise<unknown>;
+/** One offline notice (a message, or the Home tab): show rewrites it; online ends it once the daemon is connected. */
+interface Notice {
+  show: (text: string, button?: boolean) => Promise<unknown>;
+  online: () => unknown;
+}
 
 interface Owner {
   slackUserId: string;
@@ -85,7 +88,8 @@ interface Owner {
   views: Set<string>;
   files: Map<string, string>; // fileId -> original url_private_download
   threadOf: Map<string, string>; // message ts -> its thread root, for messages delivered to the daemon (in a channel, those for the agent)
-  starting: Show[]; // the offline notices whose Start was clicked, while that start runs
+  starting: Notice[]; // the offline notices whose Start was clicked, while that start runs
+  held: Map<string, Envelope>; // "channel:ts" of an offline notice -> the message it answered, delivered when its Start is clicked
   homeOpened?: Envelope; // the Home tab open this relay answered itself, for the daemon to draw once it connects
 }
 
@@ -270,6 +274,7 @@ export function createGateway(cfg: GatewayConfig) {
       files: new Map(),
       threadOf: new Map(),
       starting: [],
+      held: new Map(),
     };
     if (user) owners.set(user.id, owner);
     ownerByEmail.set(email, owner);
@@ -372,7 +377,7 @@ export function createGateway(cfg: GatewayConfig) {
     }
   }
 
-  // Nothing is held while offline: every message for the agent gets the notice, where it was written.
+  // Offline, every message for the agent gets the notice, where it was written, and is held for its Start button.
   async function goOffline(owner: Owner, env: Envelope, channel: string, inChannel: boolean) {
     if (env.type !== "events_api") return; // interactions expire in seconds; drop
     log("offline_notice", { owner: owner.email });
@@ -385,7 +390,7 @@ export function createGateway(cfg: GatewayConfig) {
       await slack("views.publish", { user_id: ev.user, view: homeView(`🔴 Offline\n${offline}`, button) });
       return;
     }
-    await slack("chat.postMessage", {
+    const posted = await slack("chat.postMessage", {
       channel,
       // A top-level DM stays top-level: no thread for a session that never started. In a channel it goes
       // in the message's thread, out of the channel's main view.
@@ -393,22 +398,25 @@ export function createGateway(cfg: GatewayConfig) {
       text: offline,
       blocks: button ? notice(offline, true) : undefined,
     });
+    if (!button || !posted.ok) return;
+    owner.held.set(`${posted.channel}:${posted.ts}`, env);
+    if (owner.held.size > 100) owner.held.delete(owner.held.keys().next().value!);
   }
 
   // The offline notice's Start button, the one interaction this relay answers itself. Each POST to START_URL
   // moves the owner's workspace one step towards running and answers {stage, text}; stage "error" is final.
   // It is called until the daemon connects, and every notice clicked shows its text.
-  async function startWorkspace(owner: Owner, show: Show) {
-    if (owner.primary) return show(ONLINE);
-    await show(STARTING);
-    if (owner.primary) return show(ONLINE); // it connected while this notice was being written
+  async function startWorkspace(owner: Owner, clicked: Notice) {
+    if (owner.primary) return clicked.online();
+    await clicked.show(STARTING);
+    if (owner.primary) return clicked.online(); // it connected while this notice was being written
     const notices = owner.starting;
-    if (notices.push(show) > 1) return; // a start already runs: this notice follows it
+    if (notices.push(clicked) > 1) return; // a start already runs: this notice follows it
     log("workspace_start", { owner: owner.email });
     const fail = (error: string) => {
       log("workspace_start_failed", { owner: owner.email, error });
       owner.starting = [];
-      return Promise.all(notices.map((s) => s(`⚠️ ${error}`, true)));
+      return Promise.all(notices.map((n) => n.show(`⚠️ ${error}`, true)));
     };
     let shown = STARTING;
     for (const end = Date.now() + (cfg.startTimeoutMs ?? 300_000); Date.now() < end; ) {
@@ -422,7 +430,7 @@ export function createGateway(cfg: GatewayConfig) {
       if (owner.starting !== notices) return; // the daemon connected
       if (!r || r.stage === "error") return fail(r?.text ?? "Could not start your workspace.");
       const text = r.text ? `⏳ ${r.text}` : STARTING;
-      if (text !== shown) await Promise.all(notices.map((s) => s((shown = text))));
+      if (text !== shown) await Promise.all(notices.map((n) => n.show((shown = text))));
       await new Promise((done) => setTimeout(done, cfg.startPollMs ?? 2000));
       if (owner.starting !== notices) return;
     }
@@ -524,12 +532,19 @@ export function createGateway(cfg: GatewayConfig) {
     if (type === "interactive" && body.actions?.[0]?.action_id === START_ACTION) {
       await evt.ack();
       const { channel_id: channel, message_ts: ts } = body.container ?? {};
-      // A notice Slack refuses to rewrite is logged: it never ends a start.
-      return startWorkspace(owner, (text, button = false) =>
-        (ts ? slack("chat.update", { channel, ts, text, blocks: notice(text, button) }) : slack("views.publish", { user_id: body.user.id, view: homeView(text, button) })).catch((err) =>
-          log("upstream_error", { owner: owner.email, error: String(err) }),
-        ),
-      );
+      // A notice Slack refuses to rewrite or delete is logged: it never ends a start.
+      const failed = (err: unknown) => log("upstream_error", { owner: owner.email, error: String(err) });
+      const show: Notice["show"] = (text, button = false) =>
+        (ts ? slack("chat.update", { channel, ts, text, blocks: notice(text, button) }) : slack("views.publish", { user_id: body.user.id, view: homeView(text, button) })).catch(failed);
+      // Online, the notice gives way to the message it answered; one with none to deliver says so.
+      const online = () => {
+        const message = owner.held.get(`${channel}:${ts}`);
+        if (!message || !owner.primary) return show(ONLINE);
+        owner.held.delete(`${channel}:${ts}`);
+        void send(owner.primary, message);
+        return slack("chat.delete", { channel, ts }).catch(failed);
+      };
+      return startWorkspace(owner, { show, online });
     }
     rewriteFiles(owner, body?.event?.files);
     let quiet = false; // a channel message not for the agent: no offline notice
@@ -756,7 +771,6 @@ export function createGateway(cfg: GatewayConfig) {
     log("subscriber_connected", { owner: owner.email, conn: conn.id });
     const notices = owner.starting;
     owner.starting = [];
-    for (const show of notices) void show(ONLINE);
 
     ws.on("pong", () => (conn.alive = true));
     ws.on("message", (raw) => {
@@ -782,6 +796,7 @@ export function createGateway(cfg: GatewayConfig) {
     ws.send(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { gateway: true } }));
     if (owner.homeOpened) void send(conn, owner.homeOpened);
     owner.homeOpened = undefined;
+    for (const n of notices) void n.online();
   }
 
   const pinger = setInterval(() => {
