@@ -542,7 +542,7 @@ test("offline: every message gets OFFLINE_MESSAGE where it was written; on conne
   assert.equal(xavi.got[1].text, "now?");
 });
 
-test("offline: the notice's Start button starts the owner's workspace and follows it until the daemon connects", async () => {
+test("offline: the notice's Start button starts the owner's workspace, follows it until the daemon connects, then delivers its message", async () => {
   const click = (container: Record<string, string>, user = "UANA") =>
     slack.emit("interactive", { type: "block_actions", user: { id: user }, container, channel: container.channel_id ? { id: container.channel_id } : undefined, view: container.view_id ? { id: container.view_id, type: "home" } : undefined, actions: [{ action_id: "relay_start" }] });
   const updates = (ts: string) => slack.calls.filter((c) => c.method === "chat.update" && c.params.ts === ts).map((c) => c.params);
@@ -558,6 +558,10 @@ test("offline: the notice's Start button starts the owner's workspace and follow
   await waitFor(() => Boolean(posts.D_UANA && posts.C_QA) && homes().length === 1);
   const dm = posts.D_UANA.ts;
   const qa = posts.C_QA.ts;
+  await slack.emit("events_api", slack.dm("UANA", "never mind", { ts: "700.000005" }));
+  await waitFor(() => posts.D_UANA.ts !== dm);
+  const unclicked = posts.D_UANA.ts;
+  const deleted = (ts: string) => slack.calls.some((c) => c.method === "chat.delete" && c.params.ts === ts);
   assert.deepEqual([buttons(posts.D_UANA.blocks), buttons(posts.C_QA.blocks)], [1, 1]);
   assert.equal(homes()[0][1].elements[0].action_id, "relay_start");
 
@@ -608,8 +612,11 @@ test("offline: the notice's Start button starts the owner's workspace and follow
   await waitFor(() => holding);
   const ana = await daemon("ana", "gw-ana");
   release();
-  await waitFor(() => updates(qa).at(-1)!.text === "🟢 Online. Send your message again." && updates(dm).at(-1)!.text === "🟢 Online. Send your message again.");
+  // Each notice clicked is deleted and its message delivered; a notice with no message to deliver says so.
+  await waitFor(() => deleted(dm) && deleted(qa));
   await waitFor(() => updates("700.000008").at(-1)?.text === "🟢 Online. Send your message again.");
+  await waitFor(() => ana.got.filter((e) => e.type === "message").length === 2);
+  assert.deepEqual(ana.got.filter((e) => e.type === "message").map((e) => [e.channel, e.text]).sort(), [["C_QA", "<@UBOT> hello?"], ["D_UANA", "hello?"]]);
   slack.hook = undefined;
   await waitFor(() => ana.got.some((e) => e.type === "app_home_opened"));
   const after = start.got.length;
@@ -622,6 +629,11 @@ test("offline: the notice's Start button starts the owner's workspace and follow
   await waitFor(() => updates("700.000009").length === 1);
   assert.equal(updates("700.000009")[0].text, "🟢 Online. Send your message again.");
   assert.equal(ana.got.filter((e) => e.type === "block_actions").length, 0);
+  // The message of a notice nobody clicked stays undelivered until its button is pressed.
+  assert.equal(deleted(unclicked), false);
+  await click({ type: "message", channel_id: "D_UANA", message_ts: unclicked });
+  await waitFor(() => ana.got.at(-1).text === "never mind" && deleted(unclicked));
+  assert.equal(updates(unclicked).length, 0);
   slack.onPost = undefined;
   await ana.app.stop();
   await waitFor(() => gw.state(USERS.UANA)!.primary === null);
