@@ -66,6 +66,8 @@ export function createMockSlack(users: Record<string, string>, channels: Record<
       }
       windows.set(method, [...hits, now]);
     }
+    const raw = await mock.hook?.(method, params);
+    if (raw) return void res.end(raw);
     const failure = mock.fail.get(method);
     if (failure) return send({ ok: false, error: failure });
 
@@ -157,6 +159,8 @@ export function createMockSlack(users: Record<string, string>, channels: Record<
     limits: {} as Record<string, { max: number; windowMs: number }>,
     /** Optional: the messages conversations.replies answers. */
     replies: undefined as ((params: Record<string, string>) => unknown[]) | undefined,
+    /** Optional: awaited before a call is answered; a string it returns is the whole reply (e.g. not JSON). */
+    hook: undefined as ((method: string, params: Record<string, string>) => Promise<string | void>) | undefined,
     /** Methods that answer ok:false with this error. */
     fail: new Map<string, string>(),
     /** Bodies posted to the upload URLs from files.getUploadURLExternal, by file id. */

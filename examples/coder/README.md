@@ -62,6 +62,11 @@ WHERE a.auth_token = $1
   AND b.build_number = (SELECT max(build_number) FROM workspace_builds WHERE workspace_id = w.id)
 ```
 
+## Starting a stopped workspace
+
+The relay's `START_URL` is served by the Coder backend in [`coder/`](../../coder/README.md), which
+also creates the account and the workspace of a user who has none.
+
 ## Operations
 
 Daemon build: every workspace start looks up the latest ach-channelmux release and installs it

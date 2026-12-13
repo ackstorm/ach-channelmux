@@ -8,7 +8,7 @@
 //     to the owner's DM,
 //   - proxies inbound file downloads so daemons never hold the bot token,
 //   - refuses a second daemon of the same owner while one is connected,
-//   - tells the owner, in the thread, when none of their daemons is connected,
+//   - tells the owner, in the thread, when none of their daemons is connected, with a button to start it,
 //   - spends the Slack app's shared rate limits for every daemon (limiter.ts),
 //   - counts usage per owner on a separate metrics port (metrics.ts).
 
@@ -35,6 +35,10 @@ export interface GatewayConfig {
   sessionPreamble?: string;
   /** Reply to a message while no daemon is connected (e.g. how to start the workspace). */
   offlineMessage?: string;
+  /** Starts the owner's workspace from the offline notice's Start button (see startWorkspace). Unset: no button. */
+  startUrl?: string;
+  startPollMs?: number;
+  startTimeoutMs?: number;
   /** Channel name -> the owner whose daemon serves its mentions; code channels open a Slack code channel. Default: DMs only. */
   channels?: Record<string, { email: string; code: boolean }>;
   /** Slack calls per minute per method (default RATES in limiter.ts); {} disables pacing. */
@@ -67,6 +71,9 @@ interface SlackUser {
   profile?: { email?: string; real_name?: string };
 }
 
+/** Rewrites one offline notice (a message, or the Home tab). */
+type Show = (text: string, button?: boolean) => Promise<unknown>;
+
 interface Owner {
   slackUserId: string;
   email: string;
@@ -78,6 +85,8 @@ interface Owner {
   views: Set<string>;
   files: Map<string, string>; // fileId -> original url_private_download
   threadOf: Map<string, string>; // message ts -> its thread root, for messages delivered to the daemon (in a channel, those for the agent)
+  starting: Show[]; // the offline notices whose Start was clicked, while that start runs
+  homeOpened?: Envelope; // the Home tab open this relay answered itself, for the daemon to draw once it connects
 }
 
 // Methods whose target (channel, or user for users.info) must be the owner's DM or the owner, one of its
@@ -104,6 +113,14 @@ const CHANNEL_SCOPED: Record<string, string[]> = {
   "agents.conversations.setView": ["channel_id"],
   "agents.conversations.archive": ["channel_id"],
 };
+const START_ACTION = "relay_start";
+const STARTING = "⏳ Starting your workspace";
+const ONLINE = "🟢 Online. Send your message again.";
+const notice = (text: string, button: boolean) => [
+  { type: "section", text: { type: "mrkdwn", text } },
+  ...(button ? [{ type: "actions", elements: [{ type: "button", style: "primary", action_id: START_ACTION, text: { type: "plain_text", text: "▶️ Start workspace", emoji: true } }] }] : []),
+];
+const homeView = (text: string, button: boolean) => ({ type: "home", blocks: notice(`*Your agent*\n${text}`, button) });
 const PASSTHROUGH = new Set(["auth.test", "team.info", "files.getUploadURLExternal"]);
 /** "2026-10-03 18:40 (Europe/Madrid)"; UTC when the zone is missing or unknown. */
 export function localTime(at: Date, tz?: string) {
@@ -252,6 +269,7 @@ export function createGateway(cfg: GatewayConfig) {
       views: new Set(),
       files: new Map(),
       threadOf: new Map(),
+      starting: [],
     };
     if (user) owners.set(user.id, owner);
     ownerByEmail.set(email, owner);
@@ -359,10 +377,12 @@ export function createGateway(cfg: GatewayConfig) {
     if (env.type !== "events_api") return; // interactions expire in seconds; drop
     log("offline_notice", { owner: owner.email });
     const ev = (env.payload as any).event.message ?? (env.payload as any).event; // an edit carries the message inside
+    const offline = cfg.offlineMessage ?? "Your workspace is offline. Start it and try again.";
+    const button = Boolean(cfg.startUrl);
     // The Home tab says so itself: the daemon that would draw it is not there.
     if (ev.type === "app_home_opened") {
-      const text = `*Your agent*\n🔴 Offline\n${cfg.offlineMessage ?? "Your workspace is offline. Start it and try again."}`;
-      await slack("views.publish", { user_id: ev.user, view: JSON.stringify({ type: "home", blocks: [{ type: "section", text: { type: "mrkdwn", text } }] }) });
+      owner.homeOpened = env;
+      await slack("views.publish", { user_id: ev.user, view: homeView(`🔴 Offline\n${offline}`, button) });
       return;
     }
     await slack("chat.postMessage", {
@@ -370,8 +390,43 @@ export function createGateway(cfg: GatewayConfig) {
       // A top-level DM stays top-level: no thread for a session that never started. In a channel it goes
       // in the message's thread, out of the channel's main view.
       thread_ts: inChannel ? ev.thread_ts ?? ev.ts : ev.thread_ts,
-      text: cfg.offlineMessage ?? "Your workspace is offline. Start it and try again.",
+      text: offline,
+      blocks: button ? notice(offline, true) : undefined,
     });
+  }
+
+  // The offline notice's Start button, the one interaction this relay answers itself. Each POST to START_URL
+  // moves the owner's workspace one step towards running and answers {stage, text}; stage "error" is final.
+  // It is called until the daemon connects, and every notice clicked shows its text.
+  async function startWorkspace(owner: Owner, show: Show) {
+    if (owner.primary) return show(ONLINE);
+    await show(STARTING);
+    if (owner.primary) return show(ONLINE); // it connected while this notice was being written
+    const notices = owner.starting;
+    if (notices.push(show) > 1) return; // a start already runs: this notice follows it
+    log("workspace_start", { owner: owner.email });
+    const fail = (error: string) => {
+      log("workspace_start_failed", { owner: owner.email, error });
+      owner.starting = [];
+      return Promise.all(notices.map((s) => s(`⚠️ ${error}`, true)));
+    };
+    let shown = STARTING;
+    for (const end = Date.now() + (cfg.startTimeoutMs ?? 300_000); Date.now() < end; ) {
+      const r: any = await fetch(cfg.startUrl!, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: owner.email, name: owner.name }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null);
+      if (owner.starting !== notices) return; // the daemon connected
+      if (!r || r.stage === "error") return fail(r?.text ?? "Could not start your workspace.");
+      const text = r.text ? `⏳ ${r.text}` : STARTING;
+      if (text !== shown) await Promise.all(notices.map((s) => s((shown = text))));
+      await new Promise((done) => setTimeout(done, cfg.startPollMs ?? 2000));
+      if (owner.starting !== notices) return;
+    }
+    return fail("Your agent did not come online.");
   }
 
   // ---------- upstream event intake ----------
@@ -465,6 +520,16 @@ export function createGateway(cfg: GatewayConfig) {
       }
       addShortcutPreamble(body, cfg.sessionPreamble, owner);
       metrics.inc("channelmux_actions_total", { owner: owner.email, kind: actionKind(body) });
+    }
+    if (type === "interactive" && body.actions?.[0]?.action_id === START_ACTION) {
+      await evt.ack();
+      const { channel_id: channel, message_ts: ts } = body.container ?? {};
+      // A notice Slack refuses to rewrite is logged: it never ends a start.
+      return startWorkspace(owner, (text, button = false) =>
+        (ts ? slack("chat.update", { channel, ts, text, blocks: notice(text, button) }) : slack("views.publish", { user_id: body.user.id, view: homeView(text, button) })).catch((err) =>
+          log("upstream_error", { owner: owner.email, error: String(err) }),
+        ),
+      );
     }
     rewriteFiles(owner, body?.event?.files);
     let quiet = false; // a channel message not for the agent: no offline notice
@@ -689,6 +754,9 @@ export function createGateway(cfg: GatewayConfig) {
     owner.primary = conn;
     metrics.set("channelmux_daemon_connected", { owner: owner.email }, 1);
     log("subscriber_connected", { owner: owner.email, conn: conn.id });
+    const notices = owner.starting;
+    owner.starting = [];
+    for (const show of notices) void show(ONLINE);
 
     ws.on("pong", () => (conn.alive = true));
     ws.on("message", (raw) => {
@@ -712,6 +780,8 @@ export function createGateway(cfg: GatewayConfig) {
       metrics.set("channelmux_daemon_connected", { owner: owner.email }, 0);
     });
     ws.send(JSON.stringify({ type: "hello", num_connections: 1, debug_info: { gateway: true } }));
+    if (owner.homeOpened) void send(conn, owner.homeOpened);
+    owner.homeOpened = undefined;
   }
 
   const pinger = setInterval(() => {

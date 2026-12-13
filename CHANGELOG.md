@@ -21,6 +21,13 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Relay: with `START_URL` set, the offline notice (DM, channel thread and Home tab) carries a
+  *Start workspace* button. The relay calls that endpoint with the owner's email until their
+  daemon connects and shows its progress on the notice. A Home tab opened while offline is
+  drawn by the daemon when it connects.
+- `coder/`: the backend for Coder, moved here from the `mychat` repository. It creates and
+  starts a user's chat workspace, serves the web channel (one URL to each user's chat app),
+  and answers the relay's `START_URL` on an internal port.
 - Prometheus usage metrics in the relay, per owner email, on `METRICS_PORT` (default 9090,
   kept off the ingress): messages, threads, commands and clicks, files, Slack calls,
   daemon connections and relay log events. Counts only, no message text.
