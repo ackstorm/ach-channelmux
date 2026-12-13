@@ -17,7 +17,7 @@ browser ──▶ coder/ (OIDC login, same create/start steps) ──redirect─
 
 | Working on | Read first |
 |---|---|
-| Relay routing or Web API rules | `README.md` relay table, then `relay/src/gateway.ts` (`routeKey`, `onUpstream`, `mayWrite`, `apiCall`) |
+| Relay routing or Web API rules | `README.md` Relay table, then `relay/src/gateway.ts` (`routeKey`, `onUpstream`, `mayWrite`, `apiCall`) |
 | How a turn renders in Slack | `daemon/src/output.ts` header, `README.md` Replies/Changes rows |
 | The Coder backend, the web channel, the offline notice's Start button | `coder/README.md`, then `coder/server.py` (`step`, `start`); relay side: `startWorkspace` in `relay/src/gateway.ts` |
 | Channels, code channels | `docs/plans/2026-10-12-channels-and-code-channels.md` (decisions, verified Slack API shapes) |

@@ -1,24 +1,38 @@
 # ach-channelmux
 
-One Slack app for a whole team, a personal coding agent per user. Each user's agent
-daemon (ours, below, running OpenCode in their own workspace; or any Slack bot that can
-change its API base URL) connects to the relay **as if it were Slack**, by pointing its
-Slack API base URL here. The relay holds the real Slack tokens; daemons never see them and can only act on
-their owner's DM and channels.
+A personal coding agent per user, running in their own workspace, reached from Slack or
+from the browser.
 
-Two parts: **channels**, which know people and messages, and a **backend**, which knows
-workspaces. The Slack channel is the relay and the daemon (below). The backend for Coder is
-[`coder/`](coder/README.md): it creates and starts a user's workspace, and serves the web
-channel (one URL to each user's chat app). Channels reach a backend only through URLs
-(`AUTH_RESOLVER_URL`, `START_URL`), so the relay and the daemon run on any platform.
+- **Channels** know people and messages.
+  - **Slack:** one Slack app for a whole team. Each user's agent daemon (ours, below, running
+    OpenCode in their own workspace; or any Slack bot that can change its API base URL)
+    connects to the relay **as if it were Slack**, by pointing its Slack API base URL here.
+    The relay holds the real Slack tokens; daemons never see them and can only act on their
+    owner's DM and channels.
+  - **Web:** one URL that takes each user to the chat app in their workspace.
+- **A backend** knows workspaces: which one is a user's, and how to create and start it. The
+  one here, [`coder/`](coder/README.md), is for [Coder](https://coder.com).
+
+A channel reaches a backend only through URLs (`AUTH_RESOLVER_URL`, `START_URL`), so the relay
+and the daemon run on any platform.
 
 ```
-Slack ──Socket Mode──▶ ach-channelmux ──"Socket Mode"──▶ daemon (pepe's workspace) ──▶ agent
-                          ▲               └─────────────────▶ daemon (xavi's workspace)
-                          └── Web API calls (allowlisted, scoped to the owner's DM and channels)
+Slack ──Socket Mode──▶ relay ──"Socket Mode"──▶ daemon (pepe's workspace) ──▶ agent
+                         ▲       └─────────────▶ daemon (xavi's workspace)
+                         └── Web API calls (allowlisted, scoped to the owner's DM and channels)
+relay ──START_URL (daemon offline: create or start the owner's workspace)──▶ backend (coder/)
+browser ──▶ backend (coder/): login, create or start the workspace ──redirect──▶ the workspace's chat app
 ```
 
-## How it works
+| Folder | What | Read |
+|---|---|---|
+| `relay/` | Slack channel: the relay | [Relay](#relay), [Configuration](#configuration), [Deploy](#deploy) |
+| `daemon/` | Slack channel: the daemon in each workspace | [Daemon](#daemon) |
+| `coder/` | The backend for Coder, and the web channel | [Backend and web channel](#backend-and-web-channel), [`coder/README.md`](coder/README.md) |
+| `chart/` | The relay's Helm chart | [Deploy](#deploy) |
+| `examples/coder/` | The daemon in Coder workspaces, and how to resolve their agent tokens | [`examples/coder/README.md`](examples/coder/README.md) |
+
+## Relay
 
 | Concern | Behaviour |
 |---|---|
@@ -33,7 +47,7 @@ Slack ──Socket Mode──▶ ach-channelmux ──"Socket Mode"──▶ dae
 | Session preamble | A top-level DM starts a thread and a new agent session; the relay appends a context block with the user's name, email and local time, plus `SESSION_PREAMBLE` (default in `relay/src/main.ts`: the user sees only reply text, so acknowledge before using tools and quote tool output). Thread replies, edits and daemon commands (`/cmd`, `$cmd`, `!shell`) pass untouched. |
 | Offline | No daemon connected: every message for the agent gets `OFFLINE_MESSAGE` as a reply where it was written (top level or its thread; in a channel only in a code channel, a message that mentions the bot, or a reply in the thread of one the relay forwarded since it started, and always in the thread); the Home tab shows 🔴 Offline with it. No message is replayed on its own; a Home tab opened meanwhile is drawn by the daemon when it connects. With `START_URL`, the notice and the Home tab carry a *Start workspace* button, for anyone who sees it (in a channel, any member starts the owner's workspace): the relay then calls `START_URL` every 2 s, shows the progress it answers on the notice, and when the daemon connects deletes the notice and delivers the message it answered (held in memory, the last 100 per owner; lost on a relay restart, and the notice then says 🟢 Online, send it again). Only a notice whose button is pressed delivers its message, also later, with the daemon already connected. The endpoint failing, or nothing connecting within 5 minutes, leaves the error and the button again. |
 | Metrics | Prometheus `/metrics` on `METRICS_PORT` only, never on the daemons' port or the ingress: its labels are owners' emails. Per owner: messages to the agent (`channelmux_messages_total`, with `author`, who wrote it in a channel, and `where`: `dm`, `channel`, `code`), new threads (`channelmux_threads_total`), commands (`$name`, `!shell`), clicks, modal submits, shortcuts and Home opens (`channelmux_actions_total{kind}`), attached files, Slack calls by method and `ok` (replies: `chat.postMessage`, `chat.startStream`), the daemon's connection (`channelmux_daemon_connected`), and every relay log event (`channelmux_events_total{event}`: connections, refusals, rate limits, offline notices, errors). Counts only: no message text, no command arguments. In memory; they reset on a restart. Tokens and cost come from the model gateway (e.g. LiteLLM spend per key), not from here. |
-| State | In memory. One replica. Slack redelivers unacked envelopes (deduplicated by `event_id`); daemons reconnect on their own. |
+| State | In memory. One replica. Slack redelivers unacked envelopes (deduplicated by `event_id`); daemons reconnect on their own. A restart loses the messages held for a *Start workspace* button. |
 
 ## Configuration
 
@@ -77,6 +91,8 @@ ConfigMap for the Grafana sidecar (`metrics.dashboards.labels`, default `grafana
 connections, offline notices, problems, and LLM spend and requests through Slack from LiteLLM's Prometheus metrics
 (`user_email`, user agent `opencode/…/acp`, the daemon's agent). Tokens are not shown: LiteLLM's token metrics carry
 no user agent, so they cannot tell Slack from a user's other clients.
+
+The chart is the relay only. The backend deploys on its own: see [Backend and web channel](#backend-and-web-channel).
 
 ## Daemon
 
@@ -125,9 +141,24 @@ Each release ships `ach-channelmux-daemon-linux-{amd64,arm64}` (glibc) and `chec
 `examples/coder/` is a complete example for Coder workspaces, including how to resolve
 Coder agent tokens; `coder/` creates and starts those workspaces.
 
+## Backend and web channel
+
+`coder/` is the backend for Coder: one rule decides which workspace is a user's and brings it
+up, creating the Coder account and the workspace when the user has none. Both channels call it:
+
+- **Web:** `https://mychat.<domain>/` logs the user in through OIDC, shows the progress and
+  redirects to the chat app in their workspace (OpenChamber by default).
+- **Slack:** the relay's `START_URL`, an internal port with no login, kept off the public route.
+
+It is one Python file with no dependencies, applied with Kustomize (`coder/kustomization.yaml`;
+with Flux, a `GitRepository` on this repository's release tags and `path: ./coder`).
+[`coder/README.md`](coder/README.md) lists what it expects in the cluster. Without it the relay
+still works: unset `START_URL` and the offline notice has no button.
+
 ## Develop
 
-Node ≥ 22.18 runs the TypeScript sources directly; there is no build step.
+Node ≥ 22.18 runs the TypeScript sources directly; there is no build step. `make test` also needs
+`uv` and `kubectl`, for `coder/`.
 
 ```sh
 npm ci
