@@ -2,11 +2,15 @@
 
 Chat relay: one Slack app for everyone; each user's agent daemon connects to it as if it were Slack.
 Two npm workspaces: the relay and the daemon (Slack ↔ ACP agent, e.g. `opencode acp`).
+Channels (Slack: relay + daemon; web: in `coder/`) know people and messages; a backend (`coder/`, Python) knows
+workspaces. A channel reaches a backend only through URLs.
 `README.md` has the behaviour and configuration.
 
 ```
 Slack ⇄ relay (one bot token: the trust boundary) ⇄ N daemons (one active per owner email) ⇄ ACP agent (opencode acp)
          routes: DM → its author's owner · CHANNELS id/name → configured owner · code channel → owner of its origin
+relay ──AUTH_RESOLVER_URL (token → email) · START_URL (email → create/start the workspace)──▶ backend (coder/)
+browser ──▶ coder/ (OIDC login, same create/start steps) ──redirect──▶ the workspace's chat app
 ```
 
 ## Read first
@@ -15,6 +19,7 @@ Slack ⇄ relay (one bot token: the trust boundary) ⇄ N daemons (one active pe
 |---|---|
 | Relay routing or Web API rules | `README.md` relay table, then `relay/src/gateway.ts` (`routeKey`, `onUpstream`, `mayWrite`, `apiCall`) |
 | How a turn renders in Slack | `daemon/src/output.ts` header, `README.md` Replies/Changes rows |
+| The Coder backend, the web channel, the offline notice's Start button | `coder/README.md`, then `coder/server.py` (`step`, `start`); relay side: `startWorkspace` in `relay/src/gateway.ts` |
 | Channels, code channels | `docs/plans/2026-10-12-channels-and-code-channels.md` (decisions, verified Slack API shapes) |
 
 ## Layout
@@ -29,16 +34,19 @@ Slack ⇄ relay (one bot token: the trust boundary) ⇄ N daemons (one active pe
 - `daemon/src/output.ts`: renders one agent turn into Slack (native stream with task cards, plain-message fallback).
 - `daemon/src/main.ts`: env config. `daemon/test/`: `e2e.test.ts` (mock Slack + real relay + daemon), `output.test.ts`, `mock-agent.ts` (ACP).
 - `chart/`: the relay's Helm chart. `examples/coder/`: the daemon in Coder workspaces.
+- `coder/`: the Coder backend and the web channel. `server.py` (standard library only, shipped in a ConfigMap),
+  `tests/test_server.py` (fake Coder API), `deploy/` + `kustomization.yaml` (applied by Flux, path `./coder`).
 
 ## Rules
 
-- Stay platform-agnostic: nothing Coder- or company-specific in `relay/`, `daemon/` or `chart/`; it goes in `examples/`.
-- Every behaviour change comes with a test; `make test` must pass (tests + helm lint).
+- Stay platform-agnostic: nothing Coder- or company-specific in `relay/`, `daemon/` or `chart/`; what knows Coder
+  goes in `coder/` (the backend) or `examples/coder/` (the daemon's install), nothing company-specific anywhere.
+- Every behaviour change comes with a test; `make test` must pass (Node tests, `coder/` pytest, kustomize build, helm lint).
 - No build step: Node runs the `.ts` sources (type stripping), so use only erasable TypeScript.
   The daemon's release binaries are compiled with Bun (`make daemon-bin`); the sources must run under both.
 - Never log or store daemon tokens in clear.
 - Conventional commits. Release with `make release-cut VERSION=X.Y.Z`; CI bumps the manifests.
-  A release publishes the daemon binaries and the chart; the relay rolls out through GitOps downstream
+  A release publishes the daemon binaries and the chart; the relay and `coder/` roll out through GitOps downstream
   (outside this repo), and daemons are updated separately.
 
 ## Gotchas
@@ -55,4 +63,7 @@ Slack ⇄ relay (one bot token: the trust boundary) ⇄ N daemons (one active pe
 - ❌ `chat.postMessage` with both `text` and `markdown_text`: Slack refuses it. ✅ One of them.
 - ❌ e2e tests waiting on the mock agent's log before the next command. ✅ Wait for the daemon's own signal (its post,
   or `turnEnded`: the `turn_ended` log line comes last). Tests run in sequence and share state.
+- ❌ A dollar sign followed by an opening brace in `coder/server.py`: Flux substitutes it in the ConfigMap. ✅ Any other form.
+- ❌ The workspace rule (which one is the user's, create, start) copied into a channel. ✅ It lives in `coder/server.py` `step`;
+  the web page and the relay's `START_URL` both call it.
 - ❌ Reading or printing the bot token to test against real Slack. ✅ Pipe it from the k8s secret into `curl -H @-`.

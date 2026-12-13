@@ -29,8 +29,18 @@ const GW_PORT = await freePort();
 const GW = `http://127.0.0.1:${GW_PORT}`;
 
 const slack = createMockSlack(USERS, CHANNEL_NAMES);
+// The START_URL endpoint: answers `reply` (null: HTTP 500) and keeps what it was sent.
+const start = { reply: { stage: "start", text: "Starting your workspace" } as { stage: string; text?: string } | null, got: [] as any[] };
+const startHook = http.createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  start.got.push(JSON.parse(Buffer.concat(chunks).toString()));
+  res.writeHead(start.reply ? 200 : 500, { "content-type": "application/json" }).end(JSON.stringify(start.reply));
+});
 let gw: ReturnType<typeof createGateway>;
 let sessionPreamble: string | undefined; // set by a test, read by the gateway on each message
+let startTimeout = 10_000; // set by a test, read by the gateway on each start
+const logs: string[] = []; // the gateway's log events
 
 type Daemon = { app: InstanceType<typeof App>; got: any[]; name: string };
 const daemons: Daemon[] = [];
@@ -78,6 +88,7 @@ async function waitFor(fn: () => boolean, ms = 3000) {
 
 before(async () => {
   await slack.start();
+  await new Promise<void>((r) => startHook.listen(0, "127.0.0.1", r));
   gw = createGateway({
     port: GW_PORT,
     publicUrl: GW,
@@ -88,11 +99,16 @@ before(async () => {
     pingIntervalMs: 1000,
     rates: {},
     offlineMessage: "Offline. Start it at <https://example.com|your workspace>.",
+    startUrl: `http://127.0.0.1:${(startHook.address() as any).port}/`,
+    startPollMs: 20,
+    get startTimeoutMs() {
+      return startTimeout;
+    },
     get sessionPreamble() {
       return sessionPreamble;
     },
     channels: CHANNELS,
-    log: () => {},
+    log: (msg) => logs.push(msg),
   });
   await gw.start();
 });
@@ -101,6 +117,7 @@ after(async () => {
   for (const d of daemons) await d.app.stop().catch(() => {});
   await gw.stop();
   await slack.stop();
+  startHook.close();
 });
 
 let pepe1: Daemon;
@@ -505,7 +522,7 @@ test("criterion 4: a second daemon of the same owner is refused while the first 
   assert.equal(pepe3.got[0].text, "now pepe3");
 });
 
-test("offline: every message gets OFFLINE_MESSAGE where it was written, and nothing is replayed on connect", async () => {
+test("offline: every message gets OFFLINE_MESSAGE where it was written; on connect no message is replayed, and the daemon gets the Home tab open to draw", async () => {
   const notice = (thread?: string) =>
     slack.calls.filter((c) => c.method === "chat.postMessage" && c.params.thread_ts === thread && /^Offline\. Start it/.test(c.params.text));
   for (const ts of ["100.000001", "100.000002"]) await slack.emit("events_api", slack.dm("UXAVI", "hello?", { ts }));
@@ -518,9 +535,96 @@ test("offline: every message gets OFFLINE_MESSAGE where it was written, and noth
   const published = JSON.parse(slack.calls.find((c) => c.method === "views.publish" && c.params.user_id === "UXAVI")!.params.view);
   assert.match(published.blocks[0].text.text, /^\*Your agent\*\n🔴 Offline\nOffline\. Start it/);
   const xavi = await daemon("xavi", "gw-xavi");
-  await slack.emit("events_api", slack.dm("UXAVI", "now?"));
   await waitFor(() => xavi.got.length === 1);
-  assert.equal(xavi.got[0].text, "now?");
+  assert.equal(xavi.got[0].type, "app_home_opened");
+  await slack.emit("events_api", slack.dm("UXAVI", "now?"));
+  await waitFor(() => xavi.got.length === 2);
+  assert.equal(xavi.got[1].text, "now?");
+});
+
+test("offline: the notice's Start button starts the owner's workspace and follows it until the daemon connects", async () => {
+  const click = (container: Record<string, string>, user = "UANA") =>
+    slack.emit("interactive", { type: "block_actions", user: { id: user }, container, channel: container.channel_id ? { id: container.channel_id } : undefined, view: container.view_id ? { id: container.view_id, type: "home" } : undefined, actions: [{ action_id: "relay_start" }] });
+  const updates = (ts: string) => slack.calls.filter((c) => c.method === "chat.update" && c.params.ts === ts).map((c) => c.params);
+  const buttons = (blocks: string) => JSON.parse(blocks).filter((b: any) => b.type === "actions").length;
+  const homes = () => slack.calls.filter((c) => c.method === "views.publish" && c.params.user_id === "UANA").map((c) => JSON.parse(c.params.view).blocks);
+  const posts: Record<string, { ts: string; blocks: string }> = {}; // channel -> its notice
+  slack.onPost = (params, ts) => (posts[params.channel] = { ts, blocks: params.blocks });
+
+  // The notice carries the button: in the DM, in a channel thread and on the Home tab.
+  await slack.emit("events_api", slack.dm("UANA", "hello?", { ts: "700.000001" }));
+  await slack.emit("events_api", inChannel("C_QA", "UXAVI", "<@UBOT> hello?", { ts: "700.000002" }));
+  await slack.emit("events_api", { type: "event_callback", event_id: "EvHomeAna", team_id: "T1", api_app_id: "A1", event: { type: "app_home_opened", user: "UANA", channel: "D_UANA", tab: "home" } });
+  await waitFor(() => Boolean(posts.D_UANA && posts.C_QA) && homes().length === 1);
+  const dm = posts.D_UANA.ts;
+  const qa = posts.C_QA.ts;
+  assert.deepEqual([buttons(posts.D_UANA.blocks), buttons(posts.C_QA.blocks)], [1, 1]);
+  assert.equal(homes()[0][1].elements[0].action_id, "relay_start");
+
+  // The endpoint fails: the notice says so and keeps the button.
+  start.reply = { stage: "error", text: "Your workspace is dormant." };
+  await click({ type: "message", channel_id: "D_UANA", message_ts: dm });
+  await waitFor(() => updates(dm).length === 2);
+  assert.deepEqual(updates(dm).map((u) => [u.text, buttons(u.blocks)]), [["⏳ Starting your workspace", 0], ["⚠️ Your workspace is dormant.", 1]]);
+  assert.equal(start.got.at(-1).email, USERS.UANA);
+  start.reply = null; // HTTP 500
+  await click({ type: "message", channel_id: "D_UANA", message_ts: dm });
+  await waitFor(() => updates(dm).at(-1)!.text === "⚠️ Could not start your workspace.");
+
+  // It never comes online: the start gives up.
+  startTimeout = 200;
+  start.reply = { stage: "start", text: "Starting your workspace" };
+  await click({ type: "message", channel_id: "D_UANA", message_ts: dm });
+  await waitFor(() => updates(dm).at(-1)!.text === "⚠️ Your agent did not come online.");
+  assert.equal(buttons(updates(dm).at(-1)!.blocks), 1);
+  startTimeout = 10_000;
+
+  // One start for every notice clicked, whoever clicks in the channel; each shows the endpoint's text.
+  const calls = start.got.length;
+  const starts = () => logs.filter((l) => l === "workspace_start").length;
+  const started = starts();
+  await click({ type: "message", channel_id: "D_UANA", message_ts: dm });
+  await click({ type: "message", channel_id: "C_QA", message_ts: qa }, "UXAVI");
+  await click({ type: "view", view_id: "V_HOME" });
+  await waitFor(() => start.got.length > calls + 1);
+  assert.equal(starts(), started + 1);
+  start.reply = { stage: "agent", text: "Waiting for the workspace to boot" };
+  await waitFor(() => updates(qa).at(-1)?.text === "⏳ Waiting for the workspace to boot" && updates(dm).at(-1)!.text === "⏳ Waiting for the workspace to boot");
+  await waitFor(() => homes().at(-1)[0].text.text === "*Your agent*\n⏳ Waiting for the workspace to boot");
+
+  // The daemon connects: the notices say so, the start stops, and the daemon gets the Home tab open to draw.
+  // Also the notice whose click was still on its way to Slack, and with Slack failing the Home tab's update.
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  let holding = false;
+  slack.hook = async (method, params) => {
+    if (method === "views.publish") return "not JSON";
+    if (method === "chat.update" && params.ts === "700.000008" && !holding) {
+      holding = true;
+      await held;
+    }
+  };
+  await click({ type: "message", channel_id: "D_UANA", message_ts: "700.000008" });
+  await waitFor(() => holding);
+  const ana = await daemon("ana", "gw-ana");
+  release();
+  await waitFor(() => updates(qa).at(-1)!.text === "🟢 Online. Send your message again." && updates(dm).at(-1)!.text === "🟢 Online. Send your message again.");
+  await waitFor(() => updates("700.000008").at(-1)?.text === "🟢 Online. Send your message again.");
+  slack.hook = undefined;
+  await waitFor(() => ana.got.some((e) => e.type === "app_home_opened"));
+  const after = start.got.length;
+  await sleep(100);
+  assert.ok(start.got.length <= after + 1);
+  assert.equal(starts(), started + 1);
+  assert.equal((await fetch(`${GW}/healthz`)).status, 200);
+  // Online, a button left on an old notice answers itself and starts nothing; the daemon never sees the click.
+  await click({ type: "message", channel_id: "D_UANA", message_ts: "700.000009" });
+  await waitFor(() => updates("700.000009").length === 1);
+  assert.equal(updates("700.000009")[0].text, "🟢 Online. Send your message again.");
+  assert.equal(ana.got.filter((e) => e.type === "block_actions").length, 0);
+  slack.onPost = undefined;
+  await ana.app.stop();
+  await waitFor(() => gw.state(USERS.UANA)!.primary === null);
 });
 
 test("session preamble: a message shortcut's text gets it too, other interactions never", () => {
